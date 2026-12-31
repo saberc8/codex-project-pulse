@@ -10,7 +10,7 @@
       const badge = snapshot?.unreadBadge;
       const count = !unavailable && badge?.known === true ? badge.count : 0;
       const unread = count > 0;
-      document.title = `${unread ? `(${count}) ` : ""}Project Pulse · 项目总控台`;
+      document.title = `${unread ? `(${count}) ` : ""}项目总控台`;
       if (previous !== unread) favicon.href = unread ? unreadIcon : baseIcon;
       previous = unread;
     },

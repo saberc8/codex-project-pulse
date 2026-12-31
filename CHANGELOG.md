@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.3 — 2026-12-31
+
+- Read projects, chat assignments and unread state from the desktop SQLite settings on every refresh. Older installations continue to use JSON. Exclude projectless chats and attached threads from project counts.
+- Shorten the Codex sidebar label and dashboard title to “项目总控台”. The plugin ID stays the same.
+
 ## 0.2.2 — Unreleased
 
 - Show Start for pending project-only todos on macOS. The action opens a new Codex chat in the project with a prefilled todo-specific instruction.

@@ -55,7 +55,7 @@ codex plugin add codex-project-pulse@project-pulse
 
 仓库自带 `.agents/plugins/marketplace.json`，市场名为 `project-pulse`。上面第一条命令也可使用完整 GitHub 仓库 URL。这是 GitHub 市场安装，不代表已经上架官方 Plugin Directory。
 
-安装或更新后，**完整退出并重新打开 Codex 所在的桌面 App**，再打开 Project Pulse 系统入口，或在聊天中输入 `$project-pulse` / “打开项目总控台”。CLI 成功只表示磁盘文件已更新；面板内刷新按钮只刷新数据，不能替换正在运行的旧 MCP 进程或旧页面。
+安装或更新后，**完整退出并重新打开 Codex 所在的桌面 App**，再打开左侧的「项目总控台」，或在聊天中输入 `$project-pulse` / “打开项目总控台”。CLI 成功只表示磁盘文件已更新；面板内刷新按钮只刷新数据，不能替换正在运行的旧 MCP 进程或旧页面。
 
 更新：
 
@@ -106,7 +106,8 @@ magpie library mcp add project_pulse python3 <仓库路径>/src/project_pulse/st
 - Claude Code 会话文件只读开头 256KB 与结尾 512KB，按文件大小和修改时间缓存；最后一条记录过长时才整份读一次。不读工具输出与思考内容，答复只取最后一条助手文字。
 - magpie 只调用 `magpie sessions --json`，不读 magpie 的私有文件；它给的恢复命令只供复制。
 - 个人待办、置顶和历史处理记录保存在 `~/.local/share/codex-project-pulse/pulse.sqlite3`。测试可通过 `PULSE_DATA_DIR` 隔离。
-- 未读使用 `.codex-global-state.json` 中当前账号、本地主机的桌面阅读索引；不会回退到旧 SQLite receipt。当前适配单一可确认账号身份，格式变化或身份不明确时显示未知。
+- 新版 Codex 的项目列表、会话归属和未读状态来自 `.codex-global-state.sqlite` 的全局设置。仅在该文件不存在时读取旧版 `.codex-global-state.json`，避免混入升级前的旧数据。
+- 未读使用当前账号、本地主机的桌面阅读索引。格式变化或账号、主机不明确时显示未知，不使用历史 SQLite receipt 推断。
 - “完成”表示最近一轮完成，不推断整个项目完成。完成未读收件箱只计完成且未读的会话；入口未读提示还包括运行中仍有旧结果未读的会话。
 - 默认排除归档会话与内部子代理。已归档聊天的关联待办仍可完成。
 - 面板不请求或渲染答复正文；点击标题直接跳转。底层兼容接口可读取最终答复，不返回推理或工具输出。

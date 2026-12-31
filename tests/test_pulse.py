@@ -1,5 +1,6 @@
 import copy
 import base64
+from contextlib import closing
 from unittest.mock import Mock, patch
 import hashlib
 import json
@@ -45,11 +46,11 @@ class PulseTest(unittest.TestCase):
             'legacyMigration': {'identityKey': 'account-a', 'adoptedHostIds': {'local': 'local:machine-a'}, 'unreadThreadIdsByHostId': {'local': ['s1']}, 'cleared': True},
         }
         (self.home / '.codex-global-state.json').write_text(json.dumps(state))
-        with sqlite3.connect(self.home / 'state_5.sqlite') as db:
+        with closing(sqlite3.connect(self.home / 'state_5.sqlite')) as db, db:
             db.executescript('CREATE TABLE threads(id TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER, agent_path TEXT, project_id TEXT, source TEXT); CREATE TABLE thread_read_receipts(thread_id TEXT,first_unread_turn TEXT,last_published_turn TEXT,revision TEXT);')
             db.executemany('INSERT INTO threads VALUES(?,?,?,?,?,?,?,?)', [('s1','/work/app','Completed',self.now,0,None,None,'vscode'), ('s2','/work/app/child','Running',self.now,0,None,None,'vscode'), ('assigned','/work/app/child','Assigned',self.now,0,None,None,'vscode'), ('sub','/work/app','Subagent',self.now,0,'/root/sub',None,'vscode'), ('archived','/work/app','Archive',self.now,1,None,None,'vscode'), ('similar','/work/app2','Another path',self.now,0,None,None,'vscode')])
             db.execute('INSERT INTO thread_read_receipts VALUES(?,?,?,?)',('s1','t1','t1','rev1'))
-        with sqlite3.connect(self.home / 'thread_history_1.sqlite') as db:
+        with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as db, db:
             db.executescript('CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,started_at INTEGER,completed_at INTEGER,rollout_ordinal INTEGER); CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_type TEXT,item_json TEXT,rollout_ordinal INTEGER);')
             db.executemany('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)',[('s1','t1','completed',self.now-30,self.now,1),('s2','t2','inProgress',self.now,None,1)])
             db.execute('INSERT INTO thread_items VALUES(?,?,?,?,?)',('s1','t1','agentMessage',json.dumps({'text':'Final answer','phase':'final_answer'}),1))
@@ -60,6 +61,96 @@ class PulseTest(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def write_desktop_settings(self, state):
+        path = self.home / '.codex-global-state.sqlite'
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS settings(scope TEXT, key TEXT, value TEXT, '
+                       'PRIMARY KEY(scope, key)) WITHOUT ROWID')
+            db.executemany('INSERT OR REPLACE INTO settings VALUES(?,?,?)',
+                           [('global', key, json.dumps(value)) for key, value in state.items()])
+        return path
+
+    def test_dashboard_refresh_tracks_sqlite_migration_and_new_conversations(self):
+        from project_pulse.mcp_server import call
+
+        def refresh():
+            return call(self.service, 'dashboard_snapshot', {})
+
+        legacy = self.home / '.codex-global-state.json'
+        state = json.loads(legacy.read_text())
+        self.assertEqual(len(refresh()['projects']), 2)
+        # The desktop migrates while the panel stays open. The JSON file stops changing.
+        state['local-projects']['new'] = {'name': 'New', 'rootPaths': ['/work/new']}
+        state['thread-project-assignments']['fresh'] = {'projectId': 'new'}
+        state['app-server-project-id-by-legacy-project-id-by-host'] = {
+            f'local:{self.home}': {'new': 'native-new'}}
+        state['electron-thread-read-state-v1']['unreadByIdentity']['account-a']['local:machine-a'] = ['fresh']
+        path = self.write_desktop_settings(state)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("INSERT INTO settings VALUES('atom', 'local-projects', '{}')")
+            db.execute("INSERT INTO settings VALUES('global', 'other', 'not JSON')")
+        with closing(sqlite3.connect(self.home / 'state_5.sqlite')) as db, db:
+            db.executemany('INSERT INTO threads VALUES(?,?,?,?,?,?,?,?)', [
+                ('fresh', '/work/app', 'Explicit', self.now + 2, 0, None, None, 'vscode'),
+                ('native', '/elsewhere', 'Native', self.now + 1, 0, None, 'native-new', 'vscode'),
+                ('root', '/work/new', 'By path', self.now, 0, None, None, 'vscode'),
+            ])
+        with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as db, db:
+            db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)',
+                       ('fresh', 'turn', 'completed', self.now, self.now + 2, 1))
+        before = hashlib.sha256(path.read_bytes()).digest()
+        snap = refresh()
+        self.assertEqual(hashlib.sha256(path.read_bytes()).digest(), before)
+        self.assertEqual({s['id'] for s in snap['sessions'] if s['projectId'] == 'new'},
+                         {'fresh', 'native', 'root'})
+        self.assertEqual([s['id'] for s in snap['sessions'] if s['needsReview']], ['fresh'])
+        state['thread-project-assignments']['fresh']['projectId'] = 'p2'
+        state['electron-thread-read-state-v1']['unreadByIdentity']['account-a']['local:machine-a'] = []
+        self.write_desktop_settings(state)
+        updated = refresh()
+        self.assertEqual(updated['unreadBadge'], {'known': True, 'count': 0})
+        self.assertEqual(next(s for s in updated['sessions'] if s['id'] == 'fresh')['projectId'], 'p2')
+
+    def test_sqlite_missing_or_invalid_read_index_never_revives_old_json(self):
+        state = json.loads((self.home / '.codex-global-state.json').read_text())
+        path = self.write_desktop_settings({'local-projects': state['local-projects']})
+        for raw in (None, '{', 'null', '{"version":2}'):
+            with self.subTest(raw=raw):
+                if raw is not None:
+                    with closing(sqlite3.connect(path)) as db, db:
+                        db.execute("INSERT OR REPLACE INTO settings VALUES('global', 'electron-thread-read-state-v1', ?)", (raw,))
+                snap = self.service.snapshot(force=True)
+                self.assertEqual(snap['unreadBadge'], {'known': False, 'count': None})
+                self.assertFalse(any(s['needsReview'] for s in snap['sessions']))
+                self.assertEqual(next(s for s in snap['sessions'] if s['id'] == 'assigned')['projectId'], 'p2')
+
+    def test_projectless_and_attached_chats_do_not_inherit_a_project_by_path(self):
+        legacy = self.home / '.codex-global-state.json'
+        state = json.loads(legacy.read_text())
+        legacy.unlink()
+        state['projectless-thread-ids'] = ['s1']
+        self.write_desktop_settings(state)
+        with closing(sqlite3.connect(self.home / 'state_5.sqlite')) as db, db:
+            db.execute('ALTER TABLE threads ADD COLUMN attached_thread_parent_id TEXT')
+            db.execute("UPDATE threads SET attached_thread_parent_id='assigned' WHERE id='s2'")
+        snap = self.service.snapshot()
+        self.assertEqual([s['id'] for s in snap['sessions']], ['assigned'])
+        self.assertEqual(snap['unreadBadge'], {'known': True, 'count': 0})
+
+    def test_unknown_settings_schema_uses_native_projects_with_unknown_unread(self):
+        with closing(sqlite3.connect(self.home / '.codex-global-state.sqlite')) as db, db:
+            db.execute('CREATE TABLE settings(key TEXT, value TEXT)')
+        with closing(sqlite3.connect(self.home / 'state_5.sqlite')) as db, db:
+            db.executescript("""
+                CREATE TABLE projects(id TEXT, name TEXT, position INTEGER);
+                CREATE TABLE project_roots(project_id TEXT, path TEXT, position INTEGER);
+                INSERT INTO projects VALUES('current', 'Current', 0);
+                INSERT INTO project_roots VALUES('current', '/work/app2', 0);
+            """)
+        snap = self.service.snapshot()
+        self.assertEqual([s['id'] for s in snap['sessions']], ['similar'])
+        self.assertEqual(snap['unreadBadge'], {'known': False, 'count': None})
 
     def test_reads_only_imported_main_sessions_and_longest_project_root(self):
         paths = list(self.home.iterdir())
@@ -105,9 +196,9 @@ class PulseTest(unittest.TestCase):
         self.service.action('acknowledge',{'id':'s1','turnId':s['turnId'],'readRevision':s['readRevision']})
         self.assertTrue(self.service.session('s1')['acknowledged'])
         self.assertTrue(self.service.session('s1')['needsReview'])
-        with sqlite3.connect(self.home/'thread_history_1.sqlite') as db:
+        with closing(sqlite3.connect(self.home/'thread_history_1.sqlite')) as db, db:
             db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)',('s1','t-new','completed',self.now,self.now,2))
-        with sqlite3.connect(self.home/'state_5.sqlite') as db:
+        with closing(sqlite3.connect(self.home/'state_5.sqlite')) as db, db:
             db.execute('UPDATE thread_read_receipts SET revision=?,last_published_turn=?',('rev-new','t-new'))
         self.service.snapshot(force=True)
         self.assertFalse(self.service.session('s1')['acknowledged'])
@@ -122,7 +213,7 @@ class PulseTest(unittest.TestCase):
         # has read it. assigned has no SQLite receipt, but the app marks it new.
         state['electron-thread-read-state-v1']['unreadByIdentity']['account-a']['local:machine-a'] = ['assigned']
         path.write_text(json.dumps(state))
-        with sqlite3.connect(self.home / 'thread_history_1.sqlite') as db:
+        with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as db, db:
             db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)', ('assigned', 't3', 'completed', self.now - 5, self.now, 1))
         snap = self.service.snapshot(force=True)
         sessions = {s['id']: s for s in snap['sessions']}
@@ -339,7 +430,7 @@ class PulseTest(unittest.TestCase):
 
     def test_archived_session_does_not_prevent_completing_existing_todo(self):
         t=self.service.action('todo',{'title':'Follow up','projectId':'p1','sessionId':'s1'})
-        with sqlite3.connect(self.home/'state_5.sqlite') as db:
+        with closing(sqlite3.connect(self.home/'state_5.sqlite')) as db, db:
             db.execute('UPDATE threads SET archived=1 WHERE id=?',('s1',))
         self.service.snapshot(force=True)
         done=self.service.action('todo',{'id':t['id'],'status':'done'})
@@ -365,6 +456,11 @@ class PulseTest(unittest.TestCase):
         self.assertTrue(replies[0]['result']['capabilities']['tools']['listChanged'])
         self.assertEqual(len(replies[1]['result']['tools']),8)
         dashboard=replies[1]['result']['tools'][0]
+        self.assertEqual(dashboard['title'], '项目总控台')
+        standard = json.loads((REPO / 'plugin.json').read_text())
+        legacy_manifest = json.loads((REPO / '.codex-plugin/plugin.json').read_text())
+        self.assertEqual(standard['extensions']['com.openai']['interface']['displayName'], dashboard['title'])
+        self.assertEqual(legacy_manifest['interface']['displayName'], dashboard['title'])
         self.assertEqual({icon['theme'] for icon in dashboard['icons']}, {'light', 'dark'})
         self.assertEqual(replies[0]['result']['serverInfo']['icons'], dashboard['icons'])
         self.assertEqual(base64.b64decode(dashboard['icons'][0]['src'].split(',')[1]),

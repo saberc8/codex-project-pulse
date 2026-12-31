@@ -1,12 +1,12 @@
 {
   "name": "codex-project-pulse",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "A desktop plugin for project activity, unread results, and linked todos across Codex, Claude Code and magpie sessions.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "requires_local_executor": true,
   "interface": {
-    "displayName": "Project Pulse · 项目总控台",
+    "displayName": "项目总控台",
     "shortDescription": "Codex 插件：项目进展、未读与待办",
     "developerName": "saber",
     "category": "Productivity",

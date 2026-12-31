@@ -27,7 +27,7 @@ TOOLS = [
 
 # Standard MCP Apps resource plus OpenAI extension entrypoints. Actual entrypoint
 # placement is decided by the host and is not a modification of the app shell.
-TOOLS[0]['title'] = 'Project Pulse · 项目总控台'
+TOOLS[0]['title'] = '项目总控台'
 TOOLS[0]['_meta'] = {
     'ui': {'resourceUri': URI},
     'openai/outputTemplate': URI,

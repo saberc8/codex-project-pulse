@@ -117,7 +117,8 @@ def match_root(cwd, projects):
 
 
 def project_for(row, projects, assignments, migration):
-    explicit = assignments.get(row["id"], {}).get("projectId")
+    assignment = assignments.get(row["id"])
+    explicit = assignment.get("projectId") if isinstance(assignment, dict) else None
     by_id = {p["id"]: p for p in projects}
     if explicit in by_id:
         return explicit
@@ -137,12 +138,44 @@ class CodexReader:
             raise Unavailable("没有发现本机 Codex 会话数据库")
         return max(paths, key=lambda p: int(p.stem.split("_")[-1]))
 
+    def _desktop_state(self):
+        # After migration the desktop leaves the old JSON in place, frozen.
+        # Never mix its projects, assignments or read flags into a SQLite snapshot.
+        path = self.home / ".codex-global-state.sqlite"
+        if not path.exists():
+            legacy = self.home / ".codex-global-state.json"
+            return json.loads(legacy.read_text()) if legacy.exists() else {}
+
+        state = {}
+        with closing(readonly(path)) as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(settings)")}
+            if not {"scope", "key", "value"} <= columns:
+                # Use the native projects table if available, with unknown read state.
+                return {}
+            rows = db.execute("""
+                SELECT key, value FROM settings
+                WHERE scope = 'global' AND key IN (
+                    'local-projects', 'thread-project-assignments', 'projectless-thread-ids',
+                    'app-server-project-id-by-legacy-project-id-by-host', 'electron-thread-read-state-v1'
+                )
+            """)
+            for key, raw in rows:
+                try:
+                    value = json.loads(raw)
+                except (TypeError, ValueError):
+                    # A broken read index must not hide otherwise usable projects.
+                    continue
+                expected = list if key == "projectless-thread-ids" else dict
+                if isinstance(value, expected):
+                    state[key] = value
+        return state
+
     def snapshot(self):
         now = time.time()
         try:
-            global_path = self.home / ".codex-global-state.json"
-            state = json.loads(global_path.read_text()) if global_path.exists() else {}
+            state = self._desktop_state()
             desktop_read = desktop_unread_index(state)
+            projectless = {tid for tid in state.get("projectless-thread-ids", []) if isinstance(tid, str)}
             names = {}
             index_path = self.home / 'session_index.jsonl'
             if index_path.exists():
@@ -162,12 +195,14 @@ class CodexReader:
                 sql = "SELECT " + ",".join(fields) + " FROM threads WHERE archived=0"
                 if "agent_path" in columns:
                     sql += " AND (agent_path IS NULL OR agent_path='/root')"
+                if "attached_thread_parent_id" in columns:
+                    sql += " AND attached_thread_parent_id IS NULL"
                 rows = [dict(r) for r in db.execute(sql + " ORDER BY updated_at DESC")]
             sessions = []
             with closing(readonly(self.home / "thread_history_1.sqlite")) as history:
                 for row in rows:
                     # Older versions encoded subagents in source, without agent_path.
-                    if 'subagent' in str(row.get("source", "")).lower():
+                    if row["id"] in projectless or 'subagent' in str(row.get("source", "")).lower():
                         continue
                     project_id = project_for(row, projects, state.get("thread-project-assignments", {}), migration)
                     if not project_id:
